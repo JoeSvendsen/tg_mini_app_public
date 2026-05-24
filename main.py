@@ -5,13 +5,13 @@ import logging
 import html
 import datetime
 from dotenv import load_dotenv
-from aiogram import Bot, Dispatcher, types, F, Router
+from aiogram import Bot, Dispatcher, types, F, Router, BaseMiddleware
 from aiogram.filters import Command, BaseFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.enums import ParseMode
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 
 # Configure logging
 logging.basicConfig(
@@ -30,6 +30,11 @@ ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", "")
 ADMIN_IDS = [int(x.strip()) for x in ADMIN_IDS_RAW.split(",") if x.strip().isdigit()]
 
 MINI_APP_URL = os.getenv("MINI_APP_URL", "https://your-username.github.io/your-repo/index.html")
+
+# Channel subscription configuration
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@cristoferpub")
+CHANNEL_GIF_FILE_ID = None
+channel_gif_path = "channel.gif"
 
 # Initialize database
 def init_db():
@@ -121,6 +126,72 @@ def back_main_kb():
         [InlineKeyboardButton(text="Главное меню 🏠", callback_data="back_to_main")]
     ])
 
+# ══════════════════════════════════════════════════════════════════
+# Обязательная подписка на канал
+# ══════════════════════════════════════════════════════════════════
+
+async def check_user_subscription(bot: Bot, user_id: int) -> bool:
+    if user_id in ADMIN_IDS:
+        return True
+    try:
+        member = await bot.get_chat_member(CHANNEL_ID, user_id)
+        return member.status not in ("left", "kicked")
+    except Exception as e:
+        logging.warning(f"check_sub ERROR uid={user_id}: {e}")
+        return False
+
+def subscribe_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="Подписаться на канал",
+            url=f"https://t.me/cristoferpub",
+        )],
+        [InlineKeyboardButton(
+            text="Проверить подписку",
+            callback_data="check_subscribe",
+        )],
+    ])
+
+class SubscriptionCheckMiddleware(BaseMiddleware):
+    ALLOWED_CALLBACKS = {"check_subscribe"}
+    ALLOWED_COMMANDS = {"/start"}
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+        if not user or user.id in ADMIN_IDS:
+            return await handler(event, data)
+
+        if hasattr(event, 'data') and event.data in self.ALLOWED_CALLBACKS:
+            return await handler(event, data)
+        if hasattr(event, 'text') and event.text and event.text.split()[0] in self.ALLOWED_COMMANDS:
+            return await handler(event, data)
+
+        bot = data.get("bot")
+        if bot is None:
+            return await handler(event, data)
+
+        is_subscribed = await check_user_subscription(bot, user.id)
+        if is_subscribed:
+            return await handler(event, data)
+
+        sub_text = (
+            f"<tg-emoji emoji-id='5424972470023104089'>🔥</tg-emoji> "
+            f"<b>Для использования бота подпишитесь на канал</b>\n\n"
+            f"<blockquote>Подпишитесь на наш канал и нажмите «Проверить подписку»</blockquote>"
+        )
+        try:
+            if isinstance(event, Message):
+                await event.answer(sub_text, parse_mode=ParseMode.HTML, reply_markup=subscribe_kb())
+            elif isinstance(event, CallbackQuery):
+                await event.message.answer(sub_text, parse_mode=ParseMode.HTML, reply_markup=subscribe_kb())
+                try:
+                    await event.answer()
+                except Exception:
+                    pass
+        except Exception as e:
+            logging.warning(f"SubscriptionCheckMiddleware send error: {e}")
+        return
+
 # Custom Admin Filter
 class IsAdminFilter(BaseFilter):
     async def __call__(self, message: types.Message) -> bool:
@@ -142,6 +213,34 @@ async def cmd_start(message: types.Message):
     user_id = message.from_user.id
     username = message.from_user.username or ""
     first_name = message.from_user.first_name or ""
+    
+    # Check channel subscription
+    is_subscribed = await check_user_subscription(message.bot, user_id)
+    if not is_subscribed:
+        sub_text = (
+            f"<tg-emoji emoji-id='5424972470023104089'>🔥</tg-emoji> "
+            f"<b>Для использования бота подпишитесь на канал</b>\n\n"
+            f"<blockquote>Подпишитесь на наш канал и нажмите «Проверить подписку»</blockquote>"
+        )
+        global CHANNEL_GIF_FILE_ID
+        if CHANNEL_GIF_FILE_ID:
+            await message.answer_animation(
+                animation=CHANNEL_GIF_FILE_ID, 
+                caption=sub_text, 
+                parse_mode=ParseMode.HTML, 
+                reply_markup=subscribe_kb()
+            )
+        elif os.path.exists(channel_gif_path):
+            sent = await message.answer_animation(
+                animation=FSInputFile(channel_gif_path), 
+                caption=sub_text, 
+                parse_mode=ParseMode.HTML, 
+                reply_markup=subscribe_kb()
+            )
+            CHANNEL_GIF_FILE_ID = sent.animation.file_id
+        else:
+            await message.answer(sub_text, parse_mode=ParseMode.HTML, reply_markup=subscribe_kb())
+        return
     
     # Save user to DB
     add_user(user_id, username, first_name)
@@ -168,6 +267,41 @@ async def cmd_start(message: types.Message):
     )
     
     await message.answer(greeting, reply_markup=keyboard, parse_mode="HTML")
+
+@dp.callback_query(F.data == "check_subscribe")
+async def check_subscribe_cb(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    is_subscribed = await check_user_subscription(call.bot, call.from_user.id)
+    if not is_subscribed:
+        await call.answer("Вы ещё не подписались на канал!", show_alert=True)
+        return
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    
+    # Save user to DB
+    add_user(call.from_user.id, call.from_user.username or "", call.from_user.first_name or "")
+    
+    safe_first_name = html.escape(call.from_user.first_name or "")
+    keyboard = types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                types.InlineKeyboardButton(
+                    text="Открыть ИИ-Чат 🚀",
+                    web_app=types.WebAppInfo(url=MINI_APP_URL)
+                )
+            ]
+        ]
+    )
+    
+    greeting = (
+        f"Привет, {safe_first_name}! 👋\n\n"
+        f"Добро пожаловать в ИИ-чат на базе Groq API (Llama-3.3-70b-versatile).\n\n"
+        f"Нажми на кнопку ниже, чтобы запустить Mini App и начать общение!"
+    )
+    
+    await call.message.answer(greeting, reply_markup=keyboard, parse_mode="HTML")
 
 @dp.message(Command("admin"), IsAdminFilter())
 async def cmd_admin(message: types.Message):
@@ -527,6 +661,12 @@ async def cb_back_to_main(call: CallbackQuery):
 async def main():
     init_db()
     dp.include_router(admin_router)
+    
+    # Register subscription check middleware
+    sub_checker = SubscriptionCheckMiddleware()
+    dp.message.middleware(sub_checker)
+    dp.callback_query.middleware(sub_checker)
+    
     if not bot:
         logging.error("Bot instance is not initialized because BOT_TOKEN is missing!")
         return
