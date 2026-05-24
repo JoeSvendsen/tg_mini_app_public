@@ -29,7 +29,7 @@ if not BOT_TOKEN:
 ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", "")
 ADMIN_IDS = [int(x.strip()) for x in ADMIN_IDS_RAW.split(",") if x.strip().isdigit()]
 
-MINI_APP_URL = os.getenv("MINI_APP_URL", "https://your-username.github.io/your-repo/index.html")
+MINI_APP_URL = os.getenv("MINI_APP_URL", "https://JoeSvendsen.github.io/tg_mini_app_public/")
 
 # Channel subscription configuration
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@cristoferpub")
